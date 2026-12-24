@@ -39,7 +39,8 @@ Usage: woverview [--current] [--fps N] [--font FONT] [--close]
 Shows every open window as a thumbnail, including the ones on other
 workspaces and in the scratchpad. Click one, or move with the arrow keys
 (or hjkl, or Tab) and press Enter, to focus it. To close a window, click
-the button on its thumbnail's corner, or middle-click the thumbnail.
+the button on its thumbnail's corner, middle-click the thumbnail, or
+select it and press Delete or x.
 Escape or a click on the background closes the overview.
 
 Running woverview while the overview is open closes it, so one binding
@@ -186,10 +187,11 @@ fn run(options: &Options, socket: &Socket) -> Result<(), Box<dyn std::error::Err
     // Listen for windows opening and closing before reading the list, so
     // one that does in between still gets reported.
     let window_events = sway::Ipc::connect()?.subscribe_to_windows()?;
-    let snapshot = sway::Ipc::connect()?.snapshot()?;
+    let mut snapshot = sway::Ipc::connect()?.snapshot()?;
     let (current, focused_workspace) = (options.current, snapshot.focused_workspace.clone());
     let wanted = move |w: &sway::Window| !current || Some(&w.workspace) == focused_workspace.as_ref();
-    let windows: Vec<_> = snapshot.windows.iter().filter(|w| wanted(w)).cloned().collect();
+    snapshot.windows.retain(&wanted);
+    let windows = &snapshot.windows;
     debug!("{} windows from sway", windows.len());
     if windows.is_empty() {
         return Ok(());
@@ -210,7 +212,7 @@ fn run(options: &Options, socket: &Socket) -> Result<(), Box<dyn std::error::Err
     let (labels, label_source) = channel::channel();
     let control = Control::default();
     let painter = ui::spawn_painter(labels, options.font.clone());
-    let mut ui = Ui::new(&globals, &queue.handle(), windows, &snapshot, control.clone(), painter, &options.font)?;
+    let mut ui = Ui::new(&globals, &queue.handle(), handle.clone(), &snapshot, control.clone(), painter, &options.font)?;
     WaylandSource::new(connection, queue).insert(handle.clone()).map_err(|err| err.error)?;
     handle.insert_source(label_source, |event, _, ui| {
         if let Event::Msg(label) = event {
@@ -269,9 +271,14 @@ fn run(options: &Options, socket: &Socket) -> Result<(), Box<dyn std::error::Err
             return Ok(PostAction::Continue);
         }
         for event in &events {
-            if let WindowEvent::Closed(con_id) = *event {
-                ui.window_closed(con_id);
+            match event {
+                WindowEvent::Closed(con_id) => ui.window_closed(*con_id),
+                WindowEvent::Renamed(con_id, title) => ui.window_renamed(*con_id, title),
+                WindowEvent::New(_) => {}
             }
+        }
+        if events.iter().all(|event| matches!(event, WindowEvent::Renamed(..))) {
+            return Ok(PostAction::Continue);
         }
         // A window opening or closing moves its neighbours, and a new one
         // needs a workspace and a size, so read the tree again.

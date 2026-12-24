@@ -36,7 +36,7 @@ Use the full path to the binary if it isn't on sway's `PATH`. Running `woverview
 
 Click a thumbnail to focus that window; sway switches to its workspace. To close a window instead, click the ✕ that shows on its corner when you hover it, or middle-click it. Click the background or press Escape to close without changing anything.
 
-From the keyboard, the arrow keys (or `hjkl`) move the selection, Tab and Shift+Tab step through windows in order, and Enter picks the selected one.
+From the keyboard, the arrow keys (or `hjkl`) move the selection, Tab and Shift+Tab step through windows in order, Enter picks the selected one, and Delete or `x` closes it.
 
 Options:
 

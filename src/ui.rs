@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use memmap2::Mmap;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::reexports::calloop::LoopHandle;
 use smithay_client_toolkit::reexports::calloop::channel::Sender as LoopSender;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers};
@@ -218,8 +219,8 @@ struct Thumb {
     label: Piece,
     /// The title, and the width it was drawn for.
     label_buffer: Option<(WlBuffer, u32)>,
-    /// The width the title was last asked for at.
-    label_width: u32,
+    /// The title as last asked for.
+    label_asked: LabelText,
     /// When the window opened, if that was while the overview was up. Its
     /// thumbnail fades in from then.
     born: Option<Instant>,
@@ -249,7 +250,7 @@ impl Thumb {
             corners: std::array::from_fn(|_| factory.piece(qh)),
             label: factory.piece(qh),
             label_buffer: None,
-            label_width: 0,
+            label_asked: LabelText::default(),
             born: None,
             closed: None,
             hidden: false,
@@ -312,6 +313,16 @@ impl Thumb {
         self.hidden = true;
     }
 
+    /// The title line this thumbnail should have.
+    fn label_text(&self) -> LabelText {
+        let window = &self.window;
+        LabelText {
+            workspace: window.workspace.clone(),
+            title: if window.title.is_empty() { window.app_id.clone() } else { window.title.clone() },
+            width: self.slot.width as u32,
+        }
+    }
+
     /// The size the layout works with: the window's width on screen, and the
     /// shape of what we captured. A client on a hidden workspace may not
     /// have redrawn since sway resized it, so the two can disagree, and
@@ -347,12 +358,18 @@ struct Animation {
     primed: bool,
 }
 
-/// A title for the painter thread to draw.
-pub struct LabelJob {
-    con_id: i64,
+/// What a title line says, and how wide it is.
+#[derive(Clone, Default, PartialEq)]
+struct LabelText {
     workspace: String,
     title: String,
     width: u32,
+}
+
+/// A title for the painter thread to draw.
+pub struct LabelJob {
+    con_id: i64,
+    text: LabelText,
     height: u32,
     scale: f64,
 }
@@ -369,13 +386,23 @@ pub fn spawn_painter(results: LoopSender<Label>, font: Font) -> mpsc::Sender<Lab
     let (jobs, queue) = mpsc::channel::<LabelJob>();
     std::thread::spawn(move || {
         for job in queue {
-            let image = paint::label(&job.workspace, &job.title, &font, job.width, job.height, job.scale);
-            if results.send(Label { con_id: job.con_id, width: job.width, image }).is_err() {
+            let LabelText { workspace, title, width } = &job.text;
+            let image = paint::label(workspace, title, &font, *width, job.height, job.scale);
+            if results.send(Label { con_id: job.con_id, width: *width, image }).is_err() {
                 return;
             }
         }
     });
     jobs
+}
+
+/// What's under the pointer. Windows go by `con_id`, since thumbnails can
+/// shift between a press and its release.
+#[derive(Clone, Copy, PartialEq)]
+enum Spot {
+    Background,
+    Thumb(i64),
+    CloseButton(i64),
 }
 
 pub struct Ui {
@@ -390,6 +417,8 @@ pub struct Ui {
     keyboard: Option<WlKeyboard>,
     pointer: Option<WlPointer>,
     qh: QueueHandle<Ui>,
+    /// Where held keys get their repeat timer.
+    event_loop: LoopHandle<'static, Ui>,
 
     layer: LayerSurface,
     factory: Factory,
@@ -411,6 +440,8 @@ pub struct Ui {
     button_hot: bool,
     pointer_at: Option<(f64, f64)>,
     pointer_serial: Option<u32>,
+    /// The mouse button held down, and where it was pressed.
+    pressed: Option<(u32, Spot)>,
 
     /// The output's size and top-left corner, in layout coordinates, and
     /// its pixels per logical pixel.
@@ -440,7 +471,7 @@ impl Ui {
     pub fn new(
         globals: &GlobalList,
         qh: &QueueHandle<Ui>,
-        windows: Vec<Window>,
+        event_loop: LoopHandle<'static, Ui>,
         snapshot: &sway::Snapshot,
         control: Control,
         painter: mpsc::Sender<LabelJob>,
@@ -488,6 +519,7 @@ impl Ui {
         // stack the way sway does, tiled under floating.
         let floor = factory.piece(qh);
         let origin = (snapshot.focused_output_rect.x, snapshot.focused_output_rect.y);
+        let windows = &snapshot.windows;
         let selected = windows.iter().position(|w| w.focused);
         let mut order: Vec<usize> = (0..windows.len()).collect();
         order.sort_by_key(|&i| (windows[i].visible, windows[i].floating));
@@ -518,6 +550,7 @@ impl Ui {
             keyboard: None,
             pointer: None,
             qh: qh.clone(),
+            event_loop,
             layer,
             factory,
             backdrop,
@@ -533,6 +566,7 @@ impl Ui {
             button_hot: false,
             pointer_at: None,
             pointer_serial: None,
+            pressed: None,
             size: (snapshot.focused_output_rect.width, snapshot.focused_output_rect.height),
             origin,
             scale,
@@ -666,6 +700,14 @@ impl Ui {
         }
     }
 
+    /// A window changed its title.
+    pub fn window_renamed(&mut self, con_id: i64, title: &str) {
+        if let Some(thumb) = self.thumbs.iter_mut().find(|t| t.window.con_id == con_id && t.closed.is_none()) {
+            thumb.window.title = title.to_owned();
+            self.refresh_labels();
+        }
+    }
+
     /// Where a thumbnail's close button goes: over its top-left corner.
     fn button_rect(&self, index: usize) -> Rect {
         let slot = self.thumbs[index].shown(Instant::now());
@@ -688,20 +730,38 @@ impl Ui {
         (x - cx).hypot(y - cy) <= BUTTON as f64 / 2.0
     }
 
+    fn spot(&self, x: f64, y: f64) -> Spot {
+        let con_id = |i: usize| self.thumbs[i].window.con_id;
+        match self.hovered {
+            Some(i) if self.on_button(x, y) => Spot::CloseButton(con_id(i)),
+            _ => self.thumb_at(x, y).map_or(Spot::Background, |i| Spot::Thumb(con_id(i))),
+        }
+    }
+
+    /// The user moved the pointer, which selects the thumbnail under it.
     fn pointer_moved(&mut self, x: f64, y: f64) {
         self.pointer_at = Some((x, y));
-        if !self.interactive() {
-            return;
+        self.update_hover();
+        if self.interactive()
+            && let Some(i) = self.hovered
+        {
+            self.select(i);
         }
+    }
+
+    /// Works out what the pointer is over. Thumbnails can move under a
+    /// pointer that sits still, so this leaves the selection alone: it may
+    /// have been made from the keyboard.
+    fn update_hover(&mut self) {
+        let Some((x, y)) = self.pointer_at.filter(|_| self.interactive()) else {
+            return;
+        };
         // The button sticks out past its thumbnail's corner, so that
         // thumbnail stays hovered while the pointer is on the button.
         let hovered = if self.on_button(x, y) { self.hovered } else { self.thumb_at(x, y) };
         // A thumbnail that just came under the pointer, say by sliding
         // there, can have its button right under it too.
         let hot = self.phase == Phase::Open && hovered.is_some_and(|i| self.over_button(i, x, y));
-        if let Some(i) = hovered {
-            self.select(i);
-        }
         self.hover(hovered, hot);
     }
 
@@ -737,8 +797,7 @@ impl Ui {
 
     /// Asks sway to close a window. Its thumbnail fades out once sway says
     /// the window is gone, so one whose app asks first, or refuses, stays.
-    fn close_window(&mut self, index: usize) {
-        let con_id = self.thumbs[index].window.con_id;
+    fn close_window(&mut self, con_id: i64) {
         debug!("asking window {con_id} to close");
         if let Err(err) = sway::Ipc::connect().and_then(|mut ipc| ipc.close(con_id)) {
             eprintln!("woverview: {err}");
@@ -825,7 +884,7 @@ impl Ui {
         let Some(thumb) = self.thumbs.iter_mut().find(|t| t.window.con_id == label.con_id && t.closed.is_none()) else {
             return;
         };
-        if label.width != thumb.label_width {
+        if label.width != thumb.label_asked.width {
             return;
         }
         let Ok(buffer) = static_buffer(&self.shm, &label.image, &self.qh) else {
@@ -933,10 +992,8 @@ impl Ui {
             // Only thumbnails fading in or out, or sliding over.
             self.render();
             // Once they settle, a different one may sit under the pointer.
-            if self.frame_wanted.is_none()
-                && let Some((x, y)) = self.pointer_at
-            {
-                self.pointer_moved(x, y);
+            if self.frame_wanted.is_none() {
+                self.update_hover();
             }
             return;
         };
@@ -975,9 +1032,7 @@ impl Ui {
                 debug!("open");
                 self.phase = Phase::Open;
                 self.sharpen();
-                if let Some((x, y)) = self.pointer_at {
-                    self.pointer_moved(x, y);
-                }
+                self.update_hover();
                 self.show_button();
                 self.control.pause(false);
             }
@@ -1166,25 +1221,22 @@ impl Ui {
                 thumb.slide = Some(Slide { from: thumb.shown(now), start: now });
             }
             thumb.slot = slot;
-            let width = slot.width as u32;
-            if width != thumb.label_width {
-                thumb.label_width = width;
-                let job = LabelJob {
-                    con_id: thumb.window.con_id,
-                    workspace: thumb.window.workspace.clone(),
-                    title: match thumb.window.title.as_str() {
-                        "" => thumb.window.app_id.clone(),
-                        title => title.to_owned(),
-                    },
-                    width,
-                    height: self.label_line,
-                    scale: self.scale,
-                };
-                let _ = self.painter.send(job);
-            }
         }
+        self.refresh_labels();
         if self.phase != Phase::Waiting {
             self.draw_ring();
+        }
+    }
+
+    /// Has the painter redo every title whose text or width changed.
+    fn refresh_labels(&mut self) {
+        for thumb in self.thumbs.iter_mut().filter(|t| t.closed.is_none()) {
+            let text = thumb.label_text();
+            if text != thumb.label_asked {
+                thumb.label_asked = text.clone();
+                let job = LabelJob { con_id: thumb.window.con_id, text, height: self.label_line, scale: self.scale };
+                let _ = self.painter.send(job);
+            }
         }
     }
 
@@ -1282,7 +1334,23 @@ impl Ui {
             Keysym::Down | Keysym::j => self.step(0.0, 1.0),
             Keysym::Tab => self.cycle(1),
             Keysym::ISO_Left_Tab => self.cycle(-1),
+            Keysym::Delete | Keysym::x => {
+                if let Some(i) = self.selected {
+                    self.close_window(self.thumbs[i].window.con_id);
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// A key is being held. Only moving around repeats; picking and closing
+    /// happen once.
+    fn key_held(&mut self, keysym: Keysym) {
+        if matches!(
+            keysym,
+            Keysym::Left | Keysym::Right | Keysym::Up | Keysym::Down | Keysym::h | Keysym::j | Keysym::k | Keysym::l | Keysym::Tab | Keysym::ISO_Left_Tab
+        ) {
+            self.key(keysym);
         }
     }
 
@@ -1400,6 +1468,10 @@ impl LayerShellHandler for Ui {
         if width > 0 && height > 0 && (width as f64, height as f64) != self.size {
             self.size = (width as f64, height as f64);
             self.relayout();
+            if self.configured {
+                self.backdrop.viewport.set_destination(width as i32, height as i32);
+                self.render();
+            }
         }
         if !self.configured {
             debug!("overlay configured");
@@ -1429,7 +1501,9 @@ impl SeatHandler for Ui {
 
     fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: WlSeat, capability: Capability) {
         if capability == Capability::Keyboard && self.keyboard.is_none() {
-            self.keyboard = self.seats.get_keyboard(qh, &seat, None).ok();
+            // Sway leaves repeating held keys to its clients.
+            let held = Box::new(|ui: &mut Ui, _: &WlKeyboard, event: KeyEvent| ui.key_held(event.keysym));
+            self.keyboard = self.seats.get_keyboard_with_repeat(qh, &seat, None, self.event_loop.clone(), held).ok();
         }
         if capability == Capability::Pointer && self.pointer.is_none() {
             self.pointer = self.seats.get_pointer(qh, &seat).ok();
@@ -1464,10 +1538,7 @@ impl KeyboardHandler for Ui {
     }
 
     fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _: u32, event: KeyEvent) {
-        // Only moving around repeats; picking and closing happen once.
-        if !matches!(event.keysym, Keysym::Escape | Keysym::Return | Keysym::KP_Enter | Keysym::space) {
-            self.key(event.keysym);
-        }
+        self.key_held(event.keysym);
     }
 
     fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _: u32, _: KeyEvent) {}
@@ -1488,24 +1559,34 @@ impl PointerHandler for Ui {
                     if let Some(cursor) = &self.cursor {
                         cursor.set_shape(serial, Shape::Default);
                     }
-                    self.pointer_moved(x, y);
+                    self.pointer_at = Some((x, y));
+                    self.update_hover();
                 }
                 PointerEventKind::Leave { .. } => {
                     self.pointer_at = None;
+                    self.pressed = None;
                     self.hover(None, false);
                 }
                 PointerEventKind::Motion { .. } => self.pointer_moved(x, y),
-                PointerEventKind::Release { button, .. } if self.interactive() => match (button, self.thumb_at(x, y)) {
-                    (BUTTON_LEFT, _) if self.on_button(x, y) => {
-                        if let Some(i) = self.hovered {
-                            self.close_window(i);
-                        }
+                PointerEventKind::Press { button, .. } if self.interactive() => {
+                    self.pressed = Some((button, self.spot(x, y)));
+                }
+                PointerEventKind::Release { button, .. } if self.interactive() => {
+                    // A click starts and ends on the same thing.
+                    let spot = self.spot(x, y);
+                    if self.pressed.take() != Some((button, spot)) {
+                        continue;
                     }
-                    (BUTTON_LEFT, Some(i)) => self.close(Some(i)),
-                    (BUTTON_MIDDLE, Some(i)) => self.close_window(i),
-                    (BUTTON_LEFT | BUTTON_RIGHT, None) => self.close(None),
-                    _ => {}
-                },
+                    let index = |con_id| self.thumbs.iter().position(|t| t.window.con_id == con_id && t.closed.is_none());
+                    match (button, spot) {
+                        (BUTTON_LEFT | BUTTON_RIGHT, Spot::Background) => self.close(None),
+                        (BUTTON_LEFT, Spot::Thumb(con_id)) => self.close(index(con_id)),
+                        (BUTTON_LEFT, Spot::CloseButton(con_id)) | (BUTTON_MIDDLE, Spot::Thumb(con_id) | Spot::CloseButton(con_id)) => {
+                            self.close_window(con_id);
+                        }
+                        _ => {}
+                    }
+                }
                 _ => {}
             }
         }

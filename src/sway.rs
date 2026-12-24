@@ -1,5 +1,5 @@
 //! The little bit of sway IPC woverview needs: read the tree, focus or
-//! close a window, hear about windows opening and closing.
+//! close a window, hear about windows opening, closing and changing title.
 
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -33,6 +33,8 @@ pub struct Window {
     pub workspace: String,
     /// Where sway put the window, in layout coordinates.
     pub rect: Rect,
+    /// Has the focus, or gets it back once a layer surface like a launcher
+    /// lets go of it.
     pub focused: bool,
     /// On screen right now: on a visible workspace, and not behind a
     /// fullscreen window or another tab.
@@ -51,6 +53,27 @@ pub struct Snapshot {
     pub focused_workspace: Option<String>,
 }
 
+impl Snapshot {
+    fn from_tree(tree: &Value) -> Self {
+        let mut walk = Walk { focused: focused_node(tree), ..Walk::default() };
+        walk.visit(tree, "", "");
+        walk.windows.sort_by(|(a_ws, a, _), (b_ws, b, _)| {
+            a_ws.cmp(b_ws).then(a.y.total_cmp(&b.y)).then(a.x.total_cmp(&b.x))
+        });
+        let (focused_output_rect, focused_output_scale) = walk
+            .outputs
+            .iter()
+            .find(|(name, ..)| Some(name) == walk.focused_output.as_ref())
+            .map_or((Rect::default(), 1.0), |(_, rect, scale)| (*rect, *scale));
+        Self {
+            windows: walk.windows.into_iter().map(|(.., window)| window).collect(),
+            focused_output_rect,
+            focused_output_scale,
+            focused_workspace: walk.focused_workspace,
+        }
+    }
+}
+
 pub struct Ipc(UnixStream);
 
 impl Ipc {
@@ -61,23 +84,7 @@ impl Ipc {
     }
 
     pub fn snapshot(&mut self) -> io::Result<Snapshot> {
-        let tree = self.request(GET_TREE, "")?;
-        let mut walk = Walk::default();
-        walk.visit(&tree, "", "");
-        walk.windows.sort_by(|(a_ws, a, _), (b_ws, b, _)| {
-            a_ws.cmp(b_ws).then(a.y.total_cmp(&b.y)).then(a.x.total_cmp(&b.x))
-        });
-        let (focused_output_rect, focused_output_scale) = walk
-            .outputs
-            .iter()
-            .find(|(name, ..)| Some(name) == walk.focused_output.as_ref())
-            .map_or((Rect::default(), 1.0), |(_, rect, scale)| (*rect, *scale));
-        Ok(Snapshot {
-            windows: walk.windows.into_iter().map(|(.., window)| window).collect(),
-            focused_output_rect,
-            focused_output_scale,
-            focused_workspace: walk.focused_workspace,
-        })
+        Ok(Snapshot::from_tree(&self.request(GET_TREE, "")?))
     }
 
     pub fn focus(&mut self, con_id: i64) -> io::Result<()> {
@@ -125,16 +132,17 @@ impl Ipc {
     }
 }
 
-/// A window opening or closing, by `con_id`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A window opening, closing or changing its title, by `con_id`.
+#[derive(Clone, Debug, PartialEq)]
 pub enum WindowEvent {
     New(i64),
     Closed(i64),
+    Renamed(i64, String),
 }
 
 /// Takes every complete message off the front of `pending`, bytes read from
 /// a connection `subscribe_to_windows` set up, and returns the windows they
-/// say opened or closed. A message cut short stays for the next read.
+/// say opened, closed or changed title. A message cut short stays for the next read.
 pub fn window_events(pending: &mut Vec<u8>) -> Vec<WindowEvent> {
     let mut events = Vec::new();
     while pending.len() >= HEADER {
@@ -156,6 +164,10 @@ pub fn window_events(pending: &mut Vec<u8>) -> Vec<WindowEvent> {
         match event["change"].as_str() {
             Some("new") => events.push(WindowEvent::New(id)),
             Some("close") => events.push(WindowEvent::Closed(id)),
+            Some("title") => {
+                let title = event["container"]["name"].as_str().unwrap_or_default();
+                events.push(WindowEvent::Renamed(id, title.to_owned()));
+            }
             _ => {}
         }
     }
@@ -172,6 +184,8 @@ struct Walk {
     windows: Vec<(usize, Rect, Window)>,
     workspaces_seen: usize,
     outputs: Vec<(String, Rect, f64)>,
+    /// The id `focused_node` found.
+    focused: Option<i64>,
     focused_output: Option<String>,
     focused_workspace: Option<String>,
 }
@@ -192,7 +206,7 @@ impl Walk {
             _ => (output, workspace),
         };
 
-        let focused = node["focused"].as_bool() == Some(true);
+        let focused = self.focused.is_some() && node["id"].as_i64() == self.focused;
         if focused {
             self.focused_output = Some(output.to_owned());
             self.focused_workspace = Some(workspace.to_owned());
@@ -205,12 +219,30 @@ impl Walk {
             self.windows.push((order, rect(&node["rect"]), window(node, workspace, focused)));
         }
 
-        let children = node["nodes"].as_array().into_iter().flatten();
-        let floating = node["floating_nodes"].as_array().into_iter().flatten();
-        for child in children.chain(floating) {
+        for child in children(node) {
             self.visit(child, output, workspace);
         }
     }
+}
+
+fn children(node: &Value) -> impl Iterator<Item = &Value> {
+    let tiled = node["nodes"].as_array().into_iter().flatten();
+    tiled.chain(node["floating_nodes"].as_array().into_iter().flatten())
+}
+
+/// The window or empty workspace that has the focus. Sway flags none as
+/// focused while a layer surface, like a launcher, holds the keyboard, so
+/// this follows each node's most recently focused child instead.
+fn focused_node(tree: &Value) -> Option<i64> {
+    let mut node = tree;
+    let mut focused = None;
+    while let Some(id) = node["focus"][0].as_i64()
+        && let Some(child) = children(node).find(|child| child["id"].as_i64() == Some(id))
+    {
+        focused = Some(id);
+        node = child;
+    }
+    focused
 }
 
 fn window(node: &Value, workspace: &str, focused: bool) -> Window {
@@ -253,18 +285,47 @@ mod tests {
     }
 
     #[test]
-    fn picks_windows_opening_and_closing_out_of_the_event_stream() {
+    fn picks_window_changes_out_of_the_event_stream() {
         let mut pending = message(WINDOW_EVENT, r#"{"change": "focus", "container": {"id": 7}}"#);
         pending.extend(message(WINDOW_EVENT, r#"{"change": "new", "container": {"id": 41}}"#));
         pending.extend(message(WINDOW_EVENT, r#"{"change": "close", "container": {"id": 42}}"#));
+        pending.extend(message(WINDOW_EVENT, r#"{"change": "title", "container": {"id": 41, "name": "New name"}}"#));
         pending.extend(message(0x8000_0000, r#"{"change": "close", "current": {"id": 3}}"#));
         let late = message(WINDOW_EVENT, r#"{"change": "close", "container": {"id": 9}}"#);
         // The last message comes in two reads.
         pending.extend(&late[..20]);
-        assert_eq!(window_events(&mut pending), [WindowEvent::New(41), WindowEvent::Closed(42)]);
+        let renamed = WindowEvent::Renamed(41, "New name".to_owned());
+        assert_eq!(window_events(&mut pending), [WindowEvent::New(41), WindowEvent::Closed(42), renamed]);
         assert_eq!(pending.len(), 20, "the half message waits for the rest");
         pending.extend(&late[20..]);
         assert_eq!(window_events(&mut pending), [WindowEvent::Closed(9)]);
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn finds_the_focus_while_a_layer_surface_holds_it() {
+        // No node says it's focused; the `focus` lists still know the order.
+        let tree = serde_json::json!({
+            "id": 1, "type": "root", "focus": [20, 10], "nodes": [
+                {"id": 10, "type": "output", "name": "A", "focus": [11], "nodes": [
+                    {"id": 11, "type": "workspace", "name": "1", "focus": [12], "nodes": [
+                        {"id": 12, "type": "con", "pid": 1, "name": "left"},
+                    ]},
+                ]},
+                {"id": 20, "type": "output", "name": "B", "scale": 2.0, "focus": [21],
+                 "rect": {"x": 1920, "y": 0, "width": 1280, "height": 720}, "nodes": [
+                    {"id": 21, "type": "workspace", "name": "2", "focus": [23, 22], "nodes": [
+                        {"id": 22, "type": "con", "pid": 2, "name": "tiled"},
+                    ], "floating_nodes": [
+                        {"id": 23, "type": "floating_con", "pid": 3, "name": "floating"},
+                    ]},
+                ]},
+            ],
+        });
+        let snapshot = Snapshot::from_tree(&tree);
+        assert_eq!(snapshot.focused_workspace.as_deref(), Some("2"));
+        assert_eq!((snapshot.focused_output_rect.x, snapshot.focused_output_scale), (1920.0, 2.0));
+        let focused: Vec<_> = snapshot.windows.iter().filter(|w| w.focused).map(|w| w.title.as_str()).collect();
+        assert_eq!(focused, ["floating"]);
     }
 }
